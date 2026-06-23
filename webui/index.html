@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Qwen3.6-35B-A3B · Arc B70</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --user:#243042; --bot:#1d2129; --acc:#5b9dff; --txt:#e6e8ec; --dim:#8b93a1; }
+  * { box-sizing:border-box; }
+  body { margin:0; height:100vh; display:flex; flex-direction:column; background:var(--bg); color:var(--txt);
+         font:15px/1.5 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif; }
+  header { padding:12px 18px; border-bottom:1px solid #262b35; display:flex; align-items:center; gap:10px; }
+  header b { font-weight:600; } header .m { color:var(--dim); font-size:13px; }
+  .toggle { margin-left:auto; display:flex; align-items:center; gap:6px; color:var(--dim); font-size:13px; cursor:pointer; user-select:none; }
+  .toggle input { accent-color:var(--acc); width:15px; height:15px; cursor:pointer; }
+  #log { flex:1; overflow-y:auto; padding:18px; display:flex; flex-direction:column; gap:14px; }
+  .row { display:flex; } .row.u { justify-content:flex-end; }
+  .bubble { max-width:760px; padding:10px 14px; border-radius:12px; white-space:pre-wrap; word-wrap:break-word; }
+  .u .bubble { background:var(--user); } .a .bubble { background:var(--bot); }
+  .think { color:var(--dim); font-size:13px; font-style:italic; border-left:2px solid #333b49; padding-left:8px; margin-bottom:6px; white-space:pre-wrap; }
+  .stat { color:var(--dim); font-size:11px; margin-top:6px; opacity:.8; }
+  form { display:flex; gap:10px; padding:14px 18px; border-top:1px solid #262b35; }
+  textarea { flex:1; resize:none; background:var(--panel); color:var(--txt); border:1px solid #2b313c; border-radius:10px;
+             padding:10px 12px; font:inherit; max-height:140px; }
+  button { background:var(--acc); color:#06101f; border:0; border-radius:10px; padding:0 18px; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  .cursor::after { content:"▋"; color:var(--acc); animation:b 1s steps(2) infinite; }
+  @keyframes b { 50%{opacity:0;} }
+  /* image upload */
+  .iconbtn { background:var(--panel); color:var(--dim); border:1px solid #2b313c; border-radius:10px; padding:0 14px;
+             font-size:18px; cursor:pointer; display:flex; align-items:center; }
+  .iconbtn:hover { color:var(--acc); border-color:var(--acc); }
+  .composer { flex:1; display:flex; flex-direction:column; gap:8px; }
+  #preview { display:none; align-items:center; gap:10px; }
+  #preview img { height:54px; border-radius:8px; border:1px solid #2b313c; }
+  #preview .x { color:var(--dim); cursor:pointer; font-size:13px; } #preview .x:hover { color:#ff6b6b; }
+  .bubble img.att { max-width:280px; max-height:280px; border-radius:8px; margin-bottom:8px; display:block; }
+</style>
+</head>
+<body>
+  <header>
+    <b>Qwen3.6-35B-A3B</b><span class="m" id="model">· 4× Arc B70 · vLLM-XPU</span>
+    <label class="toggle" title="Show the model's chain-of-thought before its answer">
+      <input type="checkbox" id="think" checked/> <span>Thinking</span>
+    </label>
+  </header>
+  <div id="log"></div>
+  <form id="f">
+    <button type="button" class="iconbtn" id="attach" title="Attach an image">📎</button>
+    <input type="file" id="file" accept="image/*" hidden/>
+    <div class="composer">
+      <div id="preview"><img id="thumb" alt="attachment"/><span class="x" id="rmimg">remove ✕</span></div>
+      <textarea id="in" rows="1" placeholder="Message…  (Enter to send, Shift+Enter for newline · 📎 to add an image)"></textarea>
+    </div>
+    <button id="send" type="submit">Send</button>
+  </form>
+<script>
+const log = document.getElementById('log'), input = document.getElementById('in'),
+      form = document.getElementById('f'), sendBtn = document.getElementById('send');
+const fileEl = document.getElementById('file'), attachBtn = document.getElementById('attach'),
+      preview = document.getElementById('preview'), thumb = document.getElementById('thumb'),
+      rmImg = document.getElementById('rmimg');
+const history = [];
+let pendingImage = null;   // data URL of the image staged for the next message
+fetch('/config').then(r=>r.json()).then(c=>{ if(c.model) document.getElementById('model').textContent = '· '+c.model+' · 4× Arc B70'; });
+
+// --- image attach ---
+attachBtn.addEventListener('click', ()=> fileEl.click());
+fileEl.addEventListener('change', ()=>{
+  const f = fileEl.files[0]; if(!f) return;
+  const r = new FileReader();
+  r.onload = ()=>{ pendingImage = r.result; thumb.src = pendingImage; preview.style.display='flex'; input.focus(); };
+  r.readAsDataURL(f);
+});
+function clearImage(){ pendingImage = null; fileEl.value=''; preview.style.display='none'; }
+rmImg.addEventListener('click', clearImage);
+// paste an image straight into the box
+input.addEventListener('paste', e=>{
+  for(const it of (e.clipboardData||{}).items||[]){
+    if(it.type && it.type.startsWith('image/')){
+      const f = it.getAsFile(); const r = new FileReader();
+      r.onload = ()=>{ pendingImage = r.result; thumb.src = pendingImage; preview.style.display='flex'; };
+      r.readAsDataURL(f); e.preventDefault();
+    }
+  }
+});
+
+function bubble(role){
+  const row = document.createElement('div'); row.className = 'row ' + (role==='user'?'u':'a');
+  const b = document.createElement('div'); b.className = 'bubble';
+  const c = document.createElement('span'); c.className = 'content'; b.appendChild(c);
+  row.appendChild(b); log.appendChild(row); log.scrollTop = log.scrollHeight;
+  b.contentNode = c; return b;
+}
+function autosize(){ input.style.height='auto'; input.style.height=Math.min(input.scrollHeight,140)+'px'; }
+input.addEventListener('input', autosize);
+input.addEventListener('keydown', e=>{ if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); form.requestSubmit(); }});
+
+form.addEventListener('submit', async e=>{
+  e.preventDefault();
+  const text = input.value.trim();
+  const img = pendingImage;
+  if(!text && !img) return;            // allow image-only, but require at least one
+  input.value=''; autosize(); sendBtn.disabled = true;
+
+  // render the user bubble (image thumbnail above the text, if any)
+  const ub = bubble('user');
+  if(img){ const im = document.createElement('img'); im.className='att'; im.src=img; ub.insertBefore(im, ub.contentNode); }
+  ub.contentNode.textContent = text;
+
+  // build the message: OpenAI multimodal content array when an image is attached
+  if(img){
+    const content = [];
+    if(text) content.push({type:'text', text});
+    content.push({type:'image_url', image_url:{url:img}});
+    history.push({role:'user', content});
+  } else {
+    history.push({role:'user', content:text});
+  }
+  clearImage();
+
+  const b = bubble('assistant'); b.classList.add('cursor');
+  let think = null, content = '';
+  const t0 = performance.now(); let ttft = null, ntok = 0, usage = null;
+  try {
+    const resp = await fetch('/api/chat', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({messages: history, thinking: document.getElementById('think').checked})});
+    const reader = resp.body.getReader(); const dec = new TextDecoder(); let buf='';
+    while(true){
+      const {value, done} = await reader.read(); if(done) break;
+      buf += dec.decode(value, {stream:true});
+      let i;
+      while((i = buf.indexOf('\n')) >= 0){
+        const line = buf.slice(0,i).trim(); buf = buf.slice(i+1);
+        if(!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if(data === '[DONE]') continue;
+        let obj; try { obj = JSON.parse(data); } catch { continue; }
+        if(obj.usage){ usage = obj.usage; }
+        if(obj.error){ content += '\n[error] '+obj.error; b.contentNode.textContent = content; continue; }
+        const d = (obj.choices && obj.choices[0] && obj.choices[0].delta) || {};
+        const rc = d.reasoning_content || d.reasoning;   // vLLM-main uses `reasoning`
+        if(rc){
+          if(ttft===null) ttft = performance.now();
+          ntok++;
+          if(!think){ think = document.createElement('div'); think.className='think'; b.insertBefore(think, b.contentNode); }
+          think.textContent += rc;
+        }
+        if(d.content){ if(ttft===null) ttft = performance.now(); ntok++; content += d.content; b.contentNode.textContent = content; }
+        log.scrollTop = log.scrollHeight;
+      }
+    }
+  } catch(err){ content += '\n[connection error] '+err; b.contentNode.textContent = content; }
+  b.classList.remove('cursor');
+  const tend = performance.now();
+  const toks = (usage && usage.completion_tokens) || ntok;
+  const dsec = ttft!=null ? (tend - ttft)/1000 : 0;
+  const tps = dsec > 0 ? toks/dsec : 0;
+  const stat = document.createElement('div'); stat.className = 'stat';
+  stat.textContent = `${toks} tok · ${tps.toFixed(1)} tok/s` + (ttft!=null ? ` · TTFT ${Math.round(ttft-t0)} ms` : '');
+  b.appendChild(stat);
+  history.push({role:'assistant', content});
+  sendBtn.disabled = false; input.focus();
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,46 @@
+# ============================================================================
+# Custom vLLM-main XPU image with WORKING graph capture for Arc B70.
+#
+# Why: the stock intel/llm-scaler-vllm:1.4 ships torch 2.10+xpu, which has NO
+# XPU graph API, so single-request decode is launch-overhead bound (~12 tok/s)
+# and the inductor path miscompiles this hybrid MoE. XPU graph capture (the
+# thing that closes the 6x gap to 75+ tok/s) only exists in torch >= 2.11.
+#
+# This reproduces the Reddit poster's "/opt/vllm-main" setup as pip-only layers
+# on top of the Intel base (keeps oneAPI runtime, oneCCL, drivers):
+#   - torch 2.12.0+xpu            -> brings torch.xpu.XPUGraph
+#   - vllm_xpu_kernels 0.1.10     -> prebuilt abi3 SYCL kernels (no compile)
+#   - vLLM main (editable, XPU)   -> has supports_xpu_graph() + CUDAGraphWrapper
+# No IPEX (vLLM main XPU dropped it); no SYCL recompile.
+# ============================================================================
+FROM intel/llm-scaler-vllm:1.4
+
+SHELL ["/bin/bash", "-c"]
+
+# 1) Upgrade the torch stack to 2.12 (XPU graph API) from the official XPU index.
+RUN pip install --no-cache-dir \
+        "torch==2.12.0" "torchvision" "torchaudio" \
+        --extra-index-url https://download.pytorch.org/whl/xpu
+
+# 2) Prebuilt XPU kernels that match vLLM main + torch 2.12 (abi3 wheel).
+RUN pip install --no-cache-dir \
+        "https://github.com/vllm-project/vllm-xpu-kernels/releases/download/v0.1.10/vllm_xpu_kernels-0.1.10-cp38-abi3-manylinux_2_28_x86_64.whl"
+
+# 3) Extra deps vLLM main's requirements/xpu.txt asks for.
+RUN pip install --no-cache-dir "numba==0.65.0" "auto_round_lib>=0.13.3" "ray>=2.9"
+
+# 4) vLLM main, editable at /opt/vllm-main (python-only on XPU). Editable so the
+#    all-reduce communicator can be patched there (VLLM_XPU_CUSTOM_AR path).
+COPY build/vllm-main /opt/vllm-main
+# Shallow clone has no git tags -> pin the version so setuptools-scm doesn't fail.
+RUN cd /opt/vllm-main && \
+    SETUPTOOLS_SCM_PRETEND_VERSION=0.14.2.dev0 \
+    VLLM_TARGET_DEVICE=xpu pip install --no-cache-dir --no-build-isolation -e . 2>&1 | tail -25
+
+ENV VLLM_TARGET_DEVICE=xpu
+WORKDIR /opt/vllm-main
+
+# 5) Critical fix: in-place XPU all-reduce so collective outputs keep a stable
+#    address across cudagraph replays (the stock .clone() returned a fresh tensor
+#    each step -> captured graph read stale memory -> garbage decode under graph).
+COPY patches/xpu_communicator.py /opt/vllm-main/vllm/distributed/device_communicators/xpu_communicator.py

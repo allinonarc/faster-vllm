@@ -1,0 +1,7 @@
+# Never send the big stuff to the docker build daemon as context
+.env
+.env.local
+models/
+hf-cache/
+*.log
+build/vllm-main/.git/

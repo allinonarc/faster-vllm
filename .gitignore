@@ -1,0 +1,11 @@
+# Large / regenerable artifacts — never commit
+.env
+.env.local
+models/
+hf-cache/
+build/
+*.log
+__pycache__/
+.claude/
+vllmcache/
+vllmcache2/

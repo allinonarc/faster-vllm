@@ -1,0 +1,116 @@
+# ============================================================================
+# Fully isolated vLLM-XPU stack: Qwen3.6-35B-A3B on 4x Intel Arc B70
+#
+#   docker compose up -d          # pin GPUs, then serve
+#   docker compose logs -f vllm   # watch startup
+#   ./benchmark.sh                # verify >= 75 tok/s single request
+#
+# Everything (model, scripts, config) lives in this folder. No host deps
+# beyond the docker engine and the already-present intel/llm-scaler-vllm image.
+# ============================================================================
+name: qwen36-b70
+
+services:
+  # --- one-shot: undo the xe-driver runtime-PM autosuspend that otherwise
+  #     deadlocks Battlemage GPUs on resume. Pins our 4 cards (2,3,4,5) active.
+  #     Privileged + host /sys write; exits 0 so vllm can start. -------------
+  gpu-prep:
+    image: alpine:latest
+    privileged: true
+    network_mode: none
+    volumes:
+      - /dev/shm:/hostshm
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        for n in 2 3 4 5; do
+          echo on > /sys/class/drm/card$${n}/device/power/control
+          echo "card$${n}: power/control=$$(cat /sys/class/drm/card$${n}/device/power/control) runtime=$$(cat /sys/class/drm/card$${n}/device/power/runtime_status)"
+        done
+        # Clear stale oneCCL/OFI PSM shm from prior --ipc host runs, else XCCL
+        # distributed init hangs intermittently.
+        rm -f /hostshm/psm_* 2>/dev/null || true
+        echo "GPUs pinned active (autosuspend disabled); stale shm cleared."
+    restart: "no"
+
+  # --- the vLLM OpenAI-compatible server ----------------------------------
+  vllm:
+    image: ${VLLM_IMAGE:-intel/llm-scaler-vllm:1.4}
+    container_name: qwen36-vllm
+    depends_on:
+      gpu-prep:
+        condition: service_completed_successfully
+    # Expose EXACTLY 4 of the 6 GPUs -> container sees xpu:0..3 (TP=4).
+    # renderD129..132 == card2,3,4,5. card1/card6 stay free for other work.
+    devices:
+      - /dev/dri/renderD129:/dev/dri/renderD129
+      - /dev/dri/renderD130:/dev/dri/renderD130
+      - /dev/dri/renderD131:/dev/dri/renderD131
+      - /dev/dri/renderD132:/dev/dri/renderD132
+    ipc: host                 # required: cross-rank shared-memory (the Reddit --ipc host)
+    shm_size: '32gb'          # the Reddit --shm-size 32g
+    ulimits:
+      memlock: -1
+    volumes:
+      - ./models/Qwen3.6-35B-A3B:/model:ro
+      - ./serve.sh:/serve.sh:ro
+    ports:
+      - "${PORT:-8100}:${PORT:-8100}"
+    environment:
+      # serve.sh tunables
+      - PORT=${PORT:-8100}
+      - SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-qwen3.6-35b-a3b}
+      - REASONING_PARSER=${REASONING_PARSER:-qwen3}
+      - TENSOR_PARALLEL_SIZE=${TENSOR_PARALLEL_SIZE:-4}
+      - DTYPE=${DTYPE:-bfloat16}
+      - MAX_MODEL_LEN=${MAX_MODEL_LEN:-32768}
+      - GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.90}
+      - MAX_NUM_SEQS=${MAX_NUM_SEQS:-64}
+      - ENABLE_GRAPH=${ENABLE_GRAPH:-1}
+      - CUDAGRAPH_MODE=${CUDAGRAPH_MODE:-PIECEWISE}
+      - CG_SIZES=${CG_SIZES:-1,2,4,8,16,32,48,100}
+      - CG_COPY=${CG_COPY:-false}
+      - EXTRA_ARGS=${EXTRA_ARGS:-}
+      - MM_LIMIT_JSON=${MM_LIMIT_JSON}
+      - HF_TOKEN=${HF_TOKEN}
+      - HF_HUB_OFFLINE=1
+      # XPU performance toggles (reverse-engineered from the Reddit run)
+      - VLLM_ATTENTION_BACKEND=${VLLM_ATTENTION_BACKEND:-}
+      - VLLM_XPU_ENABLE_XPU_GRAPH=${VLLM_XPU_ENABLE_XPU_GRAPH:-1}
+      - VLLM_XPU_CUSTOM_AR=${VLLM_XPU_CUSTOM_AR:-1}
+      - CCL_ENABLE_SYCL_KERNELS=${CCL_ENABLE_SYCL_KERNELS:-1}
+      - DISABLE_ESIMD_FUSED_INPUT=${DISABLE_ESIMD_FUSED_INPUT:-1}
+      - DISABLE_ESIMD_QKV=${DISABLE_ESIMD_QKV:-1}
+      - DISABLE_ESIMD_ATTN_GEMV=${DISABLE_ESIMD_ATTN_GEMV:-1}
+      - DISABLE_ESIMD_DENSE=${DISABLE_ESIMD_DENSE:-1}
+      - DISABLE_ESIMD_MOE=${DISABLE_ESIMD_MOE:-1}
+      - VLLM_WORKER_MULTIPROC_METHOD=spawn
+    entrypoint: ["/bin/bash", "/serve.sh"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:${PORT:-8100}/health').status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 40
+      start_period: 600s
+    restart: unless-stopped
+
+  # --- small streaming chat web UI (stdlib-only proxy to vllm) -------------
+  #     http://localhost:8080  -> proxies SSE to http://vllm:8100 internally.
+  webui:
+    image: python:3.12-slim
+    container_name: qwen36-webui
+    depends_on:
+      - vllm
+    environment:
+      - VLLM_URL=http://vllm:${PORT:-8100}
+      - MODEL=${SERVED_MODEL_NAME:-qwen3.6-35b-a3b}
+      - WEBUI_PORT=${WEBUI_PORT:-8080}
+    volumes:
+      - ./webui:/app:ro
+    working_dir: /app
+    command: ["python", "server.py"]
+    ports:
+      - "${WEBUI_PORT:-8080}:${WEBUI_PORT:-8080}"
+    restart: unless-stopped
